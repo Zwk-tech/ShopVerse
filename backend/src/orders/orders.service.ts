@@ -325,28 +325,31 @@ export class OrdersService {
             'Coupon is invalid, expired, or usage limit reached',
           );
         }
-        // T-C02 / V-06 FIX: record per-user usage atomically with global increment.
-        // P2002 means a concurrent request already recorded usage — treat as "already used".
+        // T-C02 / V-06 / CPN-E06b: record per-user usage atomically with the global increment.
+        // The UPDATE above row-locks the Coupon, serializing concurrent checkouts for it.
+        // Under that lock, count this user's usages and enforce maxUsesPerUser as a count
+        // (null = unlimited per user); a duplicate-key error no longer means "already used".
         const coupon = await tx.coupon.findUnique({
           where: { code: dto.couponCode },
-          select: { id: true },
+          select: { id: true, maxUsesPerUser: true },
         });
         if (coupon) {
-          try {
-            await tx.couponUsage.create({
-              data: { couponId: coupon.id, userId },
+          if (
+            coupon.maxUsesPerUser !== null &&
+            coupon.maxUsesPerUser !== undefined
+          ) {
+            const userUsage = await tx.couponUsage.count({
+              where: { couponId: coupon.id, userId },
             });
-          } catch (e) {
-            if (
-              e instanceof Prisma.PrismaClientKnownRequestError &&
-              e.code === 'P2002'
-            ) {
+            if (userUsage >= coupon.maxUsesPerUser) {
               throw new BadRequestException(
-                'Coupon already used by this account',
+                'You have reached the usage limit for this coupon',
               );
             }
-            throw e;
           }
+          await tx.couponUsage.create({
+            data: { couponId: coupon.id, userId },
+          });
         }
       }
 

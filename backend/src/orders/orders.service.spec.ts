@@ -166,7 +166,8 @@ describe('OrdersService', () => {
       });
       prisma.cartItem.deleteMany.mockResolvedValue({ count: 1 });
       prisma.$executeRaw.mockResolvedValue(1);
-      prisma.coupon.findUnique.mockResolvedValue({ id: 5 });
+      prisma.coupon.findUnique.mockResolvedValue({ id: 5, maxUsesPerUser: null });
+      prisma.couponUsage.count.mockResolvedValue(0);
       prisma.couponUsage.create.mockResolvedValue({});
       prisma.trackingEvent.create.mockResolvedValue({});
 
@@ -180,6 +181,69 @@ describe('OrdersService', () => {
         2000,
         1,
       );
+    });
+
+    // CPN-E06b: maxUsesPerUser is a count, not a single-use unique constraint.
+    const mockPlaceOrderWithCoupon = (maxUsesPerUser: number | null, priorUses: number) => {
+      prisma.address.findFirst.mockResolvedValue(address);
+      mockCouponsService.applyDiscount.mockResolvedValue(200);
+      prisma.$transaction.mockImplementation(
+        (cb: (tx: typeof prisma) => unknown) => cb(prisma),
+      );
+      prisma.order.create.mockResolvedValue({
+        id: 12,
+        total: 1800,
+        discountAmount: 200,
+        items: [],
+        user: {},
+      });
+      prisma.cartItem.deleteMany.mockResolvedValue({ count: 1 });
+      prisma.$executeRaw.mockResolvedValue(1);
+      prisma.coupon.findUnique.mockResolvedValue({ id: 5, maxUsesPerUser });
+      prisma.couponUsage.count.mockResolvedValue(priorUses);
+      prisma.couponUsage.create.mockResolvedValue({});
+      prisma.trackingEvent.create.mockResolvedValue({});
+    };
+
+    it('allows second use when maxUsesPerUser=2 and user has one prior use', async () => {
+      mockPlaceOrderWithCoupon(2, 1);
+      await expect(
+        service.placeOrder(1, {
+          addressId: 2,
+          reservationId: 1,
+          couponCode: 'SAVE20',
+        }),
+      ).resolves.toMatchObject({ id: 12 });
+      expect(prisma.couponUsage.create).toHaveBeenCalledWith({
+        data: { couponId: 5, userId: 1 },
+      });
+    });
+
+    it('rejects use when maxUsesPerUser=2 is already reached', async () => {
+      mockPlaceOrderWithCoupon(2, 2);
+      await expect(
+        service.placeOrder(1, {
+          addressId: 2,
+          reservationId: 1,
+          couponCode: 'SAVE20',
+        }),
+      ).rejects.toThrow(/usage limit/i);
+      expect(prisma.couponUsage.create).not.toHaveBeenCalled();
+    });
+
+    it('allows repeat use when maxUsesPerUser is null (unlimited per user)', async () => {
+      mockPlaceOrderWithCoupon(null, 5);
+      await expect(
+        service.placeOrder(1, {
+          addressId: 2,
+          reservationId: 1,
+          couponCode: 'SAVE20',
+        }),
+      ).resolves.toMatchObject({ id: 12 });
+      expect(prisma.couponUsage.count).not.toHaveBeenCalled();
+      expect(prisma.couponUsage.create).toHaveBeenCalledWith({
+        data: { couponId: 5, userId: 1 },
+      });
     });
 
     it('throws BadRequestException when reservation is invalid', async () => {

@@ -11,7 +11,7 @@
  */
 import { INestApplication } from '@nestjs/common';
 import { getTestApp, closeTestApp } from './helpers/app';
-import { prisma, cleanDatabase, createUser, createCoupon } from './helpers/db';
+import { prisma, cleanDatabase, createUser, createCoupon, seedCart } from './helpers/db';
 import {
   cleanQATables,
   ensureWallet,
@@ -538,29 +538,37 @@ it('CPN-E06b: maxUsesPerUser=2 → first two uses succeed, third rejected', asyn
 
   const s = await makeShopper({ stock: 30, cartQty: 1 });
 
-  // Manually seed two CouponUsage rows (simulates 2 prior orders)
-  await prisma.couponUsage.createMany({
-    data: [
-      { couponId: coupon.id, userId: s.user.id },
-      // @@unique([couponId, userId]) allows only one row — use usedCount approach instead
-    ],
-    skipDuplicates: true,
-  });
-  // Increment usedCount directly (mirrors what placeOrder does)
-  await prisma.$executeRaw`UPDATE "Coupon" SET "usedCount" = 2 WHERE id = ${coupon.id}`;
-  // Simulate 2 past usages by updating CouponUsage count via a second user create workaround:
-  // Since @@unique([couponId, userId]), we track how many times in a separate counter.
-  // Actually the schema has @@unique([couponId, userId]) meaning one row per user.
-  // The count() check is simply: count(rows WHERE couponId AND userId) >= maxUsesPerUser.
-  // With one row the count is 1. So maxUsesPerUser=2 means the user can use twice? No —
-  // that would require 2 CouponUsage rows but @@unique prevents it.
-  // CONCLUSION: current schema (@@unique) effectively caps at 1 use per user regardless
-  // of maxUsesPerUser value. Document this.
-  const usageCount = await prisma.couponUsage.count({ where: { couponId: coupon.id, userId: s.user.id } });
-  // With @@unique([couponId, userId]), count is always 0 or 1.
-  // maxUsesPerUser > 1 is not fully supported by the current schema — it's always capped at 1.
-  // This is a design limitation; document for Phase-2 fix.
-  expect(usageCount).toBeLessThanOrEqual(1);
+  // Each checkout consumes the cart, so re-seed cart + reservation before each attempt.
+  const placeWithCoupon = async () => {
+    await seedCart(s.user.id, s.variant.id, 1);
+    const reservation = await reservationService.createReservation(s.user.id);
+    return ordersService.placeOrder(s.user.id, {
+      addressId: s.address.id,
+      reservationId: reservation.reservationId,
+      couponCode: coupon.code,
+    });
+  };
+
+  // First two uses succeed — CouponUsage now records one row per use.
+  const first = await placeWithCoupon();
+  const second = await placeWithCoupon();
+  expect(first.id).not.toBe(second.id);
+  expect(
+    await prisma.couponUsage.count({
+      where: { couponId: coupon.id, userId: s.user.id },
+    }),
+  ).toBe(2);
+
+  // Third use rejected with usage-limit error; no order or usedCount change.
+  await expect(placeWithCoupon()).rejects.toThrow(/usage limit/i);
+  const after = await prisma.coupon.findUnique({ where: { id: coupon.id } });
+  expect(after!.usedCount).toBe(2);
+  expect(
+    await prisma.order.count({
+      where: { userId: s.user.id, couponCode: coupon.code },
+    }),
+  ).toBe(2);
+  await assertI9();
 });
 
 // ══════════════════════════════════════════════════════════════════════════════

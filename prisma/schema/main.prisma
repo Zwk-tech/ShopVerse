@@ -490,7 +490,7 @@ model CouponUsage {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   usedAt    DateTime @default(now())
 
-  @@unique([couponId, userId]) // one record per user per coupon; increment usedCount there
+  @@index([couponId, userId]) // CPN-E06b: one row per use; maxUsesPerUser enforced by count
   @@index([userId])
 }
 
